@@ -1,25 +1,17 @@
-# Worked implementation and examples
+# The worked change: `parseBackup` and `validateBackupRecords`
 
 [Course index](README.md)
 
 ## Before and after
 
-**Before:** Backup parsing checked only outer arrays/settings presence, so malformed events, recurrence, application history or duplicate IDs could reach the stores.
+**Before:** import checked the `app` marker, the version, and that `events`, `applications`, `categories` and `settings` existed. Anything inside those arrays was trusted.
 
-**After:** Backup parsing validates supported version, settings, category/event/application IDs, real dates, recurrence bounds, nested history and salary relationships before approving replacement.
+**After:** `parseBackup` keeps those shape checks and then calls `validateBackupRecords`, which checks every setting, category, event, recurrence rule, detached-occurrence link, application, salary pair and history entry, plus ID uniqueness per collection. The version check accepts exactly `BACKUP_VERSION` and nothing else, and a test pins the lower bound (`version: 0` is rejected).
 
-## Predict this example
-
-A backup created by buildBackup still imports. Change an event start to 2026-02-30T09:00, set recurrence interval to zero, duplicate an ID, empty required application history or invert salary bounds: parseBackup returns an error before store replacement.
-
-Before running anything, write the exact expected stored values and visible response. Include ids or record counts where they matter. Then run the focused tests and reproduce the matching UI/API action. Do not settle for seeing a success message: inspect the authoritative stored result as well.
-
-## Actual implementation excerpt
-
-The lines below are the ones Astra changed (compare `AstraOrganized2/astrafinalplan/implementation/batch04/backups/73/src/lib/backup.ts` with `diff --strip-trailing-cr -w`): `parseBackup` returns a discriminated `ParseResult` instead of throwing, checks the version strictly, and hands the candidate to `validateBackupRecords` before anything is replaced. The file is shown in the repository's single-quote, no-semicolon style. The linked source is authoritative if you later edit the project.
+## Layer 1: `parseBackup` (shape)
 
 ```typescript
-// src/lib/backup.ts:38
+// src/lib/backup.ts:38-88
 export function parseBackup(raw: string): ParseResult {
   let data: unknown
   try {
@@ -45,203 +37,97 @@ export function parseBackup(raw: string): ParseResult {
       error: `That backup is version ${String(candidate.version)}, which this build cannot read.`,
     }
   }
-  if (
-    !Array.isArray(candidate.events) ||
-    !Array.isArray(candidate.applications)
-  ) {
-    return {
-      ok: false,
-      error: 'The backup is missing its events or applications.',
-    }
-  }
-  if (
-    !Array.isArray(candidate.categories) ||
-    candidate.categories.length === 0
-  ) {
-    return {
-      ok: false,
-      error: 'The backup is missing its calendar categories.',
-    }
-  }
-  if (typeof candidate.settings !== 'object' || candidate.settings === null) {
-    return { ok: false, error: 'The backup is missing its settings.' }
-  }
-
+  // lines 63-83: events/applications must be arrays, categories a non-empty
+  // array, settings a non-null object
   const problem = validateBackupRecords(candidate)
   if (problem) return { ok: false, error: problem }
   return { ok: true, backup: candidate as Backup }
 }
 ```
 
-## How to reason through the code
+Three design choices to notice:
 
-1. Identify the inputs. Distinguish data supplied by a caller from state read from storage or a trusted context.
-2. Find the guard clauses. For each early return or thrown error, describe which invariant it protects and whether anything has already been written.
-3. Find the candidate state or query. Explain whether it mutates an existing object or constructs a replacement.
-4. Locate the persistence operation. For asynchronous code, follow the promise through success and rejection; for transactions, check that all related writes use the same transaction object.
-5. Find the output or state publication. Ask what a repeated invocation would do after the first invocation succeeds.
+1. **It returns, it never throws.** The result is a discriminated union, `{ ok: true; backup } | { ok: false; error }` (`backup.ts:30-31`). The caller must check `result.ok` before TypeScript lets it read `result.backup`. Compare that with a `throw`, which the caller can forget to catch.
+2. **Order of checks is order of messages.** A file that is from another app *and* the wrong version reports only "not produced by this app". Each check assumes the previous ones passed.
+3. **`typeof data !== 'object'` lets arrays through.** `JSON.parse('[]')` is an object, so it passes line 46, then fails the `app` check at line 51 with "not produced by this app". Correct outcome, slightly misleading message.
 
-Use this project-specific reasoning as your guide:
+## Layer 2: `validateBackupRecords` (records)
 
-Casting JSON to Backup tells TypeScript to trust the programmer; it does not inspect the file. A valid outer object can still contain events:[null] or recurrence.interval=0. The latter can break recurrence generation or create excessive work. Validate nested values at the import boundary before passing them to any replaceAll action.
+The function in [src/lib/backupValidation.ts](../src/lib/backupValidation.ts) is one long sequence of early returns. Use this table as a map; each row is one `return` you can trigger.
 
-Duplicate IDs are a data-integrity problem even when every individual row is otherwise valid. React keys, store updates and references all rely on identity. The validator checks uniqueness within each record collection and each application history. It validates real calendar dates and increasing local event times without converting local appointments into UTC instants. An unknown category ID remains compatible with the existing display fallback.
+| Lines | Checks | Message on failure |
+|---|---|---|
+| 25 | top level is a plain object | `Invalid backup object.` |
+| 27-42 | theme/view/week-start enums, `dayStartHour` 0-23, `dayEndHour` 1-24 and greater than start, `dailyGoal` and `stalePeriodDays` integers ≥ 1, `displayName` text, three booleans | `Invalid backup settings.` |
+| 43 | `exportedAt` parses as a date | `Invalid export timestamp.` |
+| 44-50 | each collection is an array of ≤ 100,000 objects with unique non-empty `id`s | `Invalid or duplicate <name> IDs.` |
+| 51-57 | category `name` non-empty, `slot` 1-8, `hidden` boolean | `Invalid calendar category.` |
+| 59-73 | event title, text fields, `allDay`, `start`/`end` as local times with `end > start`, timestamps, `exceptions` all real dates | `Invalid calendar event.` |
+| 74-85 | if `recurrence` is not null: known `freq`, `interval` 1-1000, `byWeekday` integers 0-6, `until` null or a real date | `Invalid event recurrence.` |
+| 86-92 | if present, `detachedFrom` has a non-empty `seriesId` and a real `date` | `Invalid detached event.` |
+| 93-94 | if present, `jobId` is text | `Invalid linked application.` |
+| 97-112 | application `company`/`role` non-empty, `stage` in `JOB_STAGES`, `appliedDate` real, `workMode` enum, timestamps, `starred`, five text fields, `tags` array of text | `Invalid application record.` |
+| 113-118 | each salary is `null` or a finite number ≥ 0 | `Invalid salary.` |
+| 119-124 | `salaryMin ≤ salaryMax` when both set | `Salary minimum exceeds maximum.` |
+| 125-134 | `history` is a non-empty array with unique ids, known stages, real dates, text notes | `Invalid application history.` |
+| 136 | everything passed | returns `null` |
 
-The parser is pure: it returns either a validated backup or an error. Purity makes malformed cases easy to test without touching storage. Actual replacement still spans multiple localStorage-backed stores; validating first prevents malformed input from causing partial replacement, but a quota failure during later writes is a separate atomicity problem. A future redesign could store one versioned document or use one IndexedDB transaction.
+Two things the table makes visible:
 
-## Three variations to work through
+- **The first failure wins.** The function returns one message, without saying which record. A user with 400 applications learns that one of them is invalid, not which one. Exercise 6 fixes that.
+- **One message can have several causes.** `events: [null]` produces `Invalid or duplicate events IDs.` because `unique` (line 23) rejects non-object rows before any event-level check runs. The rejection is correct; the message describes the wrong problem.
 
-**Normal variation — round trip.** Export a backup, import it unchanged. Predict: `ok: true`, the toast reports the same counts, and `localStorage` values are byte-identical to before the import. Compare with the browser devtools Application tab.
-
-**Invalid variation — the wrong version.** Edit the file's `version` to `0`, then to `99`. Predict the two messages (`That backup is version 0, which this build cannot read.` and the same for 99) and that no store changed. Then remove `categories`: predict which check fires first.
-
-**Boundary variation — a failure between stores.** In the console, wrap `localStorage.setItem` so the second call throws, import a valid file, reload. Predict which of settings, calendar and jobs survived; then read chapter 7 boundary 5 and exercise 3.
-
-## Executable examples
-
-These are the actual regression tests in [src/lib/backup.test.ts](../src/lib/backup.test.ts). Read each test as arrange → act → assert. Setup creates a controlled initial state, the action exercises the application code, and assertions compare observable behavior with an independently stated expectation.
+## Layer 3: the caller
 
 ```typescript
-import { describe, expect, it } from 'vitest'
-import { applicationsToCsv, buildBackup, parseBackup } from './backup'
-import { DEFAULT_SETTINGS } from '@/store/settings'
-import { DEFAULT_CATEGORIES } from '@/store/calendar'
-import { makeApplication, makeEvent } from '@/test/factories'
-
-const validBackup = () =>
-  buildBackup({
-    settings: DEFAULT_SETTINGS,
-    categories: DEFAULT_CATEGORIES,
-    events: [makeEvent()],
-    applications: [makeApplication()],
+// src/features/settings/SettingsPage.tsx:53-67
+const handleImport = async (file: File) => {
+  const result = parseBackup(await file.text())
+  if (!result.ok) {
+    toast({ title: 'Import failed', body: result.error, ttl: 8000 })
+    return
+  }
+  const { backup } = result
+  replaceSettings({ ...DEFAULT_SETTINGS, ...backup.settings })
+  replaceCalendar({ events: backup.events, categories: backup.categories })
+  replaceJobs(backup.applications)
+  toast({
+    title: 'Backup restored',
+    body: `${backup.applications.length} applications and ${backup.events.length} calendar entries.`,
   })
-
-describe('parseBackup', () => {
-  it('accepts a backup this app produced', () => {
-    const result = parseBackup(JSON.stringify(validBackup()))
-
-    expect(result.ok).toBe(true)
-    if (result.ok) {
-      expect(result.backup.applications).toHaveLength(1)
-      expect(result.backup.events).toHaveLength(1)
-    }
-  })
-
-  it('rejects text that is not JSON', () => {
-    const result = parseBackup('not json at all')
-    expect(result).toEqual({
-      ok: false,
-      error: 'That file is not valid JSON.',
-    })
-  })
-
-  it('rejects a file from another app', () => {
-    const result = parseBackup(
-      JSON.stringify({ app: 'something-else', version: 1 }),
-    )
-    expect(result.ok).toBe(false)
-  })
-
-  it('rejects a backup written by an older version (no migration path exists)', () => {
-    const result = parseBackup(JSON.stringify({ ...validBackup(), version: 0 }))
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.error).toMatch(/version 0/)
-  })
-
-  it('rejects a backup written by a newer version', () => {
-    const result = parseBackup(
-      JSON.stringify({ ...validBackup(), version: 99 }),
-    )
-    expect(result.ok).toBe(false)
-  })
-
-  it('rejects a backup missing its applications', () => {
-    const { applications: _dropped, ...rest } = validBackup()
-    const result = parseBackup(JSON.stringify(rest))
-
-    expect(result.ok).toBe(false)
-    if (!result.ok) expect(result.error).toMatch(/events or applications/)
-  })
-
-  it('rejects a backup with no categories', () => {
-    const result = parseBackup(
-      JSON.stringify({ ...validBackup(), categories: [] }),
-    )
-    expect(result.ok).toBe(false)
-  })
-})
-
-describe('applicationsToCsv', () => {
-  it('writes a header row plus one row per application', () => {
-    const csv = applicationsToCsv([makeApplication(), makeApplication()])
-    expect(csv.split('\r\n')).toHaveLength(3)
-  })
-
-  it('quotes values containing commas and doubles embedded quotes', () => {
-    const csv = applicationsToCsv([
-      makeApplication({ company: 'Acme, Inc.', notes: 'They said "maybe"' }),
-    ])
-
-    expect(csv).toContain('"Acme, Inc."')
-    expect(csv).toContain('"They said ""maybe"""')
-  })
-
-  it('joins tags with a semicolon so they survive a comma-delimited file', () => {
-    const csv = applicationsToCsv([
-      makeApplication({ tags: ['react', 'remote'] }),
-    ])
-    expect(csv).toContain('react; remote')
-  })
-})
-
-describe('nested backup validation', () => {
-  it('rejects impossible dates, duplicate identities and invalid recurrence before store replacement', () => {
-    for (const mutate of [
-      (b: ReturnType<typeof validBackup>) => {
-        b.events[0].start = '2026-02-30T09:00'
-      },
-      (b: ReturnType<typeof validBackup>) => {
-        b.events.push({ ...b.events[0] })
-      },
-      (b: ReturnType<typeof validBackup>) => {
-        b.events[0].recurrence = {
-          freq: 'daily',
-          interval: 0,
-          byWeekday: [],
-          until: null,
-        }
-      },
-      (b: ReturnType<typeof validBackup>) => {
-        b.applications[0].history = []
-      },
-      (b: ReturnType<typeof validBackup>) => {
-        b.settings.dayEndHour = b.settings.dayStartHour
-      },
-      (b: ReturnType<typeof validBackup>) => {
-        b.applications[0].salaryMin = 200
-        b.applications[0].salaryMax = 100
-      },
-    ]) {
-      const backup = validBackup()
-      mutate(backup)
-      expect(parseBackup(JSON.stringify(backup)).ok).toBe(false)
-    }
-  })
-  it('rejects nested nonobjects and unsupported older versions without throwing', () => {
-    const backup = validBackup()
-    for (const extra of [
-      { events: [null] },
-      { applications: [{ id: 'broken' }] },
-      { settings: [] },
-      { version: -1 },
-    ])
-      expect(parseBackup(JSON.stringify({ ...backup, ...extra })).ok).toBe(
-        false,
-      )
-  })
-})
+}
 ```
+
+The `{ ...DEFAULT_SETTINGS, ...backup.settings }` merge looks like it fills in missing settings, but the validator already rejects a file with any setting missing, so the defaults are always overwritten. It is harmless defense in depth (and `settings.ts:47` merges with defaults a second time). There is also no confirmation step: a valid file replaces all your data the moment you pick it, unlike **Load sample data**, which goes through a `ConfirmDialog` (`SettingsPage.tsx:393-400`). Exercise 7 adds one.
+
+## Predict, then run
+
+For each input, write the toast text and whether `localStorage` changes, then try it in the app with an exported file.
+
+| Edit to a freshly exported backup | Your prediction | Answer (check after) |
+|---|---|---|
+| none | | `Backup restored`, stores replaced with identical data |
+| `"version": 0` | | `That backup is version 0, which this build cannot read.`; nothing changes |
+| delete the `categories` key | | `The backup is missing its calendar categories.` |
+| first event `"start": "2026-02-30T09:00"` | | `Invalid calendar event.` |
+| first event `"recurrence": {"freq":"daily","interval":0,"byWeekday":[],"until":null}` | | `Invalid event recurrence.` |
+| copy the first event so it appears twice | | `Invalid or duplicate events IDs.` |
+| first application `"history": []` | | `Invalid application history.` |
+| first event `"categoryId": "does-not-exist"` | | `Backup restored`: the validator does not check references |
+| `"settings": {..., "dailyGoal": 2.5}` | | `Invalid backup settings.` |
+
+The answers in the right-hand column were confirmed by running `validateBackupRecords` against a minimal valid backup (see [VERIFICATION.md](VERIFICATION.md)). If your browser disagrees, find out why before moving on.
+
+## The regression tests
+
+The tests live in [src/lib/backup.test.ts](../src/lib/backup.test.ts). Rather than copy them here, read them with these notes:
+
+- **`validBackup()` (lines 7-13)** builds a backup through the real `buildBackup` using `DEFAULT_SETTINGS`, `DEFAULT_CATEGORIES` and the factories. Every negative test starts from a valid file and changes one thing, so a failure can only be caused by that change.
+- **`describe('parseBackup')` (lines 15-68)** covers the shape layer: accepted round trip, non-JSON, wrong app, version 0, version 99, missing applications, empty categories.
+- **The table-driven test (lines 94-125)** loops over six mutation functions and expects `ok` to be `false` for each. It is compact, but it only asserts `false`. If a mutation were rejected for an unrelated reason, the test would still pass, and one of them is: the `dayEndHour` mutation (line 114) writes through to the shared `DEFAULT_SETTINGS` object, so the salary case that follows is rejected by the settings check. Exercise 1 walks you into this and out again.
+- **The "nested nonobjects" test (lines 126-137)** spreads overrides onto a backup: `events: [null]`, an application that is only `{ id: 'broken' }`, `settings: []`, `version: -1`. It does prove the validator does not throw on garbage (a `TypeError` from reading `.title` of `null` would fail the test). Because it runs after the mutation above, though, its starting backup already has invalid settings, so it does not prove that each override is what caused the rejection.
+- **`applicationsToCsv` tests (lines 70-91)** are about export, not import, but show the same "construct an awkward input, assert the exact output" style.
 
 ## Explain it back
 
-Give a five-minute walkthrough: the original problem, one invariant, the exact changed function, the most revealing failure test, and one remaining limitation. You should be able to explain why the implementation is correct for the worked example without reading the code aloud line by line.
+Give a five-minute walkthrough without reading the code aloud: the original problem, the two layers of checks, why the second cast at `backup.ts:87` is safe, the most revealing test, and one gap (choose from `stamp` leniency, unchecked references, or the `dailyGoal` round-trip bug).

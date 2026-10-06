@@ -1,81 +1,227 @@
-# Solutions and engineering review
+# Solutions and reviewer notes
 
-[Course index](README.md) · [Practice prompts](05-PRACTICE.md)
+[Course index](README.md) · [Exercises](05-PRACTICE.md)
 
-Attempt each exercise before using these notes. These are solution approaches and review criteria, not claims that every extension has been implemented. The actual completed behavior is described in the worked-change chapter.
+Attempt each exercise first. These are reference approaches, not the only correct answers, and none of them is applied to the repository.
 
-## Existing implementation
-
-Backup parsing validates supported version, settings, category/event/application IDs, real dates, recurrence bounds, nested history and salary relationships before approving replacement.
-
-The key model is: The browser stores calendar events, categories, job applications and settings with Zustand/localStorage. Events can recur and reference job IDs. Applications have a current stage plus StageChange history. A Backup contains all four stores, app marker, version and exportedAt.
-
-The worked fixture should behave as follows: A backup created by buildBackup still imports. Change an event start to 2026-02-30T09:00, set recurrence interval to zero, duplicate an ID, empty required application history or invert salary bounds: parseBackup returns an error before store replacement.
-
-## Extension solutions
-
-### Exercise 1
-
-**Prompt:** Display an import summary before replacing local data.
-
-**Approach:** Count validated events/applications/categories and show exportedAt. Do not mutate stores until the user chooses the replacement action.
-
-**Review:** the summary must be computed from the parsed and validated backup (counts of events, applications, categories and `exportedAt`) and shown before any `replaceAll` call; a test renders the summary for a valid file and asserts no store changed until the confirm action runs.
-
-### Exercise 2
-
-**Prompt:** Show a helpful field path in validation errors.
-
-**Approach:** Carry the collection index and field name through validation, such as events[2].recurrence.interval, while keeping raw file contents out of generic error logs.
-
-**Review:** the message must carry the collection index and field name (`events[2].recurrence.interval`) produced by `validateBackupRecords`, and must not include raw file contents; assert the exact path string in a test and show that a valid file still parses.
-
-### Exercise 3
-
-**Prompt:** Simulate storage failure between replacing two stores.
-
-**Approach:** Use disposable storage and throw on the second write. Observe which stores changed and document the gap rather than asserting an unsupported all-or-nothing guarantee.
-
-**Review:** stub `localStorage.setItem` to throw on the second call, import a valid file, then read all three keys back: document exactly which stores changed and which did not; the test must not assert all-or-nothing, because the current code does not provide it.
-
-### Exercise 4
-
-**Prompt:** Move backup replacement to a single transactional persistence boundary.
-
-**Approach:** Use a single IndexedDB transaction or one versioned localStorage value. Plan migration and publish UI state only after the commit succeeds.
-
-**Review:** the design must name the single boundary (one versioned `localStorage` value or one IndexedDB transaction), show that UI state is published only after the commit resolves, and include a migration plan for existing per-store keys.
-
-### Exercise 7 — referential check on categoryId
-
-Reference (reject policy):
+## Exercise 1: named cases with expected messages
 
 ```ts
-const categoryIds = new Set(value.categories.map((c: { id: string }) => c.id));
-for (const [i, e] of value.events.entries()) {
-  if (!categoryIds.has(e.categoryId))
-    return `events[${i}].categoryId ${JSON.stringify(e.categoryId)} is not a category in this backup.`;
+type B = ReturnType<typeof validBackup>
+
+it.each<[string, (b: B) => void, string]>([
+  ['an impossible date', (b) => { b.events[0].start = '2026-02-30T09:00' }, 'Invalid calendar event.'],
+  ['a duplicate event id', (b) => { b.events.push({ ...b.events[0] }) }, 'Invalid or duplicate events IDs.'],
+  ['a zero recurrence interval', (b) => {
+    b.events[0].recurrence = { freq: 'daily', interval: 0, byWeekday: [], until: null }
+  }, 'Invalid event recurrence.'],
+  ['an empty history', (b) => { b.applications[0].history = [] }, 'Invalid application history.'],
+  ['an empty day window', (b) => { b.settings.dayEndHour = b.settings.dayStartHour }, 'Invalid backup settings.'],
+  ['inverted salary bounds', (b) => {
+    b.applications[0].salaryMin = 200
+    b.applications[0].salaryMax = 100
+  }, 'Salary minimum exceeds maximum.'],
+])('rejects %s', (_name, mutate, message) => {
+  const backup = validBackup()
+  mutate(backup)
+  expect(parseBackup(JSON.stringify(backup))).toEqual({ ok: false, error: message })
+})
+```
+
+**The surprise explained.** `buildBackup` spreads `input` into a new top-level object (`backup.ts:22-27`), but `settings` inside it is still the exported `DEFAULT_SETTINGS` object from `src/store/settings.ts:5`. The "empty day window" mutation sets `DEFAULT_SETTINGS.dayEndHour = 7`, permanently for the rest of the test file. Every later `validBackup()` therefore has invalid settings, so:
+
+- the salary case is rejected by the settings check, never reaching the salary check;
+- the whole "rejects nested nonobjects" test (`backup.test.ts:126-137`) runs on an already-invalid fixture, so all four of its cases would pass even if the validator ignored them.
+
+Fix it at the source, in `validBackup()`:
+
+```ts
+const validBackup = () =>
+  buildBackup({
+    settings: { ...DEFAULT_SETTINGS },
+    categories: DEFAULT_CATEGORIES.map((c) => ({ ...c })),
+    events: [makeEvent()],
+    applications: [makeApplication()],
+  })
+```
+
+Copying the categories too costs nothing and prevents the same bug the first time someone writes `b.categories[0].slot = 9`. This is the classic shape of a test that passes for the wrong reason: a shared mutable fixture makes the result depend on test order. Asserting the exact message (as above) is what exposes it.
+
+**Review criteria:** one case per behaviour, the message asserted exactly, failures identifiable by name, no shared state between cases.
+
+## Exercise 2: characterization tests
+
+```ts
+describe('validation gaps (current behaviour)', () => {
+  it('accepts an unknown categoryId (no reference check yet)', () => {
+    const backup = buildBackup({
+      settings: { ...DEFAULT_SETTINGS },
+      categories: DEFAULT_CATEGORIES,
+      events: [makeEvent({ categoryId: 'does-not-exist' })],
+      applications: [makeApplication()],
+    })
+    expect(parseBackup(JSON.stringify(backup)).ok).toBe(true)
+  })
+
+  it('accepts a non-ISO createdAt because stamp uses Date.parse', () => {
+    const backup = buildBackup({
+      settings: { ...DEFAULT_SETTINGS },
+      categories: DEFAULT_CATEGORIES,
+      events: [makeEvent({ createdAt: 'x 2026' })],
+      applications: [makeApplication()],
+    })
+    expect(parseBackup(JSON.stringify(backup)).ok).toBe(true)
+  })
+})
+```
+
+**Review criteria:** the test name says it documents a gap, so nobody mistakes it for a requirement.
+
+## Exercise 3: round-trip fix
+
+The minimal producer-side fix:
+
+```tsx
+// SettingsPage.tsx, daily goal
+onChange={(e) => update('dailyGoal', Math.max(1, Math.round(Number(e.target.value)) || 1))}
+// quiet period
+onChange={(e) => update('stalePeriodDays', Math.max(3, Math.round(Number(e.target.value)) || 14))}
+```
+
+Adding `step={1}` to both inputs helps the browser's spinner, but does not stop typed decimals, so the rounding is still needed.
+
+On the floors: making the validator's `stalePeriodDays` floor 3 would reject old files with 1 or 2 that some earlier build might have written. There is no evidence any build did (the form has always clamped to 3 in this repository), so either choice is defensible; what matters is writing the reason down.
+
+**Review criteria:** the fix is at the producer, the domain rule ("a count is a whole number") is stated, and there is a test that would catch the round-trip failing again. The strongest version of that test is a **property**: for any settings the form can produce, `parseBackup(JSON.stringify(buildBackup(...))).ok` is true.
+
+## Exercise 4: categoryId policy
+
+Reject policy, inside `validateBackupRecords` before the events loop:
+
+```ts
+const categoryIds = new Set(categories.map((c: { id: string }) => c.id))
+// inside the events loop, after the existing event checks
+if (!categoryIds.has(e.categoryId)) return 'Event refers to a category that is not in this backup.'
+```
+
+Remap policy, as a separate pure step that `parseBackup` calls after validation:
+
+```ts
+function remapCategories(b: Backup): Backup {
+  const ids = new Set(b.categories.map((c) => c.id))
+  const fallback = b.categories[0].id
+  return {
+    ...b,
+    events: b.events.map((e) => (ids.has(e.categoryId) ? e : { ...e, categoryId: fallback })),
+  }
 }
 ```
 
-Reference test skeleton: `parseBackup(JSON.stringify({ ...validBackup(), events: [{ ...makeEvent(), categoryId: "missing" }] }))` -> `ok === false` and `error` matches `/events\[0\]\.categoryId/`.
+`b.categories[0]` is safe because `parseBackup` already rejected an empty list (`backup.ts:72-80`).
 
-Review: the check must run before any store is replaced (validation happens in `parseBackup`, the stores are touched only in `handleImport` after `result.ok`), and the message must carry the index so a user can find the row in a large file. If you chose remap instead, show where the default category comes from and prove the original file is not modified.
+**Review criteria:** the policy is written down; reject happens before any store write (it does, because `parseBackup` runs before `handleImport` touches a store); remap never mutates its input. A reviewer would also ask: "Should `jobId` get the same treatment?" Today a dangling `jobId` is harmless, so leaving it is fine, but say so in the PR.
 
-## Review questions with answer guidance
+## Exercise 5: strict timestamps
 
-**Why not trust input just because it came from this UI?** A caller can bypass the UI, a saved file can be edited, and older data can have a different shape. Validate at the boundary that owns the operation.
+```ts
+const stamp = (v: unknown) =>
+  typeof v === 'string' &&
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{3})?Z$/.test(v) &&
+  Number.isFinite(Date.parse(v))
+```
 
-**Why keep the id stable?** It identifies the same domain record across views and edits. Changing it can create duplicates, disconnect child records or make reconciliation impossible.
+The regex fixes the format; `Date.parse` still rejects things like month 13. It does not catch `2026-02-30T00:00:00Z` (V8 rolls it into March). If that matters, reuse the `date` helper on `v.slice(0, 10)`, exactly as `local` does on line 20.
 
-**What makes the failure test meaningful?** It observes the promised state invariant. For this project, explain exactly why the failing scenario in [src/lib/backup.test.ts](../src/lib/backup.test.ts) would detect the original or a plausible regression.
+**Review criteria:** everything the app writes (`toISOString()`) is still accepted; the decision about milliseconds is tested in both directions.
 
-**What does the test not prove?** A bounded suite does not prove all concurrency, browsers, deployment configurations or unrelated domain behavior. Name the real limitation from this lesson instead of adding a generic disclaimer.
+## Exercise 6: field paths
 
-**When should you extract a helper?** When it isolates a coherent responsibility, makes an invariant clearer or enables a meaningful test without duplicating application logic. A pure validator and a shared persistence boundary are common examples, but do not abstract solely to increase the number of files.
+The shape of a good solution:
 
-## A sample change explanation
+```ts
+for (const [i, e] of events.entries()) {
+  const at = (field: string) => `events[${i}].${field}`
+  if (!nonempty(e.title)) return `${at('title')}: required`
+  if (!local(e.start)) return `${at('start')}: not a valid local date-time`
+  if (!local(e.end)) return `${at('end')}: not a valid local date-time`
+  if (e.end <= e.start) return `${at('end')}: must be after start`
+  // ...
+}
+```
 
-“The previous behavior was: Backup parsing checked only outer arrays/settings presence, so malformed events, recurrence, application history or duplicate IDs could reach the stores. I changed the implementation so that: Backup parsing validates supported version, settings, category/event/application IDs, real dates, recurrence bounds, nested history and salary relationships before approving replacement. The strongest evidence is the regression that exercises the worked fixture and checks authoritative state. A remaining design question is the final stretch exercise.”
+**Review criteria:** the path is enough to find the record in a large file; no field *values* appear in messages (a reviewer should check this with a test, as the exercise asks); the order of checks still guarantees that `e.end <= e.start` only runs after both have been proved to be well-formed strings.
 
-Replace that explanation with your own words and actual test results. A strong junior engineer can connect a concrete user problem to code, verification and a clearly stated limit. Completing that explanation independently is the final checkpoint for this course.
+## Exercise 7: confirm before replacing
+
+```tsx
+const [pending, setPending] = useState<Backup | null>(null)
+
+const handleImport = async (file: File) => {
+  const result = parseBackup(await file.text())
+  if (!result.ok) {
+    toast({ title: 'Import failed', body: result.error, ttl: 8000 })
+    return
+  }
+  setPending(result.backup)
+}
+
+const applyPending = () => {
+  if (!pending) return
+  replaceSettings({ ...DEFAULT_SETTINGS, ...pending.settings })
+  replaceCalendar({ events: pending.events, categories: pending.categories })
+  replaceJobs(pending.applications)
+  toast({ title: 'Backup restored', body: `${pending.applications.length} applications and ${pending.events.length} calendar entries.` })
+  setPending(null)
+}
+
+// in the JSX, next to the other dialogs
+<ConfirmDialog
+  open={pending !== null}
+  title="Replace your data with this backup?"
+  body={pending ? `${pending.events.length} calendar entries, ${pending.applications.length} applications and ${pending.categories.length} categories, exported ${pending.exportedAt}.` : ''}
+  confirmLabel="Replace my data"
+  onCancel={() => setPending(null)}
+  onConfirm={applyPending}
+/>
+```
+
+These props match `ConfirmDialog`'s signature (`src/components/ui/ConfirmDialog.tsx:4-18`); note `body` must be a plain string. You will also need `import type { Backup } from '@/lib/backup'`.
+
+**Review criteria:** no store is touched before confirm; cancel leaves storage byte-identical; the summary is computed from the validated backup, not the raw file.
+
+## Exercise 8: what to look for
+
+There is no single expected answer; the deliverable is an accurate description. A good test:
+
+- spies on `Storage.prototype.setItem`, lets call 1 through, throws on call 2, and restores the spy afterwards;
+- calls `replaceSettings`, `replaceCalendar`, `replaceJobs` in order, wrapped so the test can see whether and where an exception escapes;
+- asserts what is in each store's `getState()` **and** what `localStorage.getItem('questboard.*.v1')` returns.
+
+Reviewers should push back on any test that asserts "all or nothing", because nothing in the current code provides that guarantee.
+
+## Exercise 9: what a strong design note contains
+
+- The current guarantee, stated precisely: "a malformed file changes nothing; a valid file is written as three independent keys."
+- The target: "after an import, either all three stores reflect the file, or none do, including across a reload."
+- Option A, one combined key: simple and synchronous, but every small edit (renaming a category) rewrites everything, and the three stores would need a shared persistence layer instead of three `persist` wrappers.
+- Option B, IndexedDB transaction: real atomicity and more space, but asynchronous; the UI must wait for `transaction.oncomplete` before showing "restored", and all existing reads change.
+- Migration: on first load, read the three old keys, write the new format, and only then delete the old keys (so a crash during migration loses nothing).
+
+## Things a senior reviewer would flag in the current code
+
+These are verified observations, not changes made by this course.
+
+1. **Shared mutable fixture.** `validBackup()` passes `DEFAULT_SETTINGS` by reference, and the table-driven test mutates `b.settings.dayEndHour` (`backup.test.ts:114`). That mutates the exported constant for the rest of the file, so the salary case and the whole "nested nonobjects" test pass for the wrong reason (see exercise 1). Confirmed by replaying the loop against `validateBackupRecords`: after the settings mutation, a fresh `validBackup()` returns `Invalid backup settings.`.
+2. **Misleading message.** `events: [null]` is reported as `Invalid or duplicate events IDs.` because `unique` (`backupValidation.ts:22-24`) does the object check. Correct rejection, wrong explanation.
+3. **Producer and validator disagree.** The settings form can store `dailyGoal: 2.5` (`SettingsPage.tsx:289`), which the validator rejects (`backupValidation.ts:35`).
+4. **Comment drift.** `types.ts:25` says an unknown `categoryId` "falls back to the first category"; the code (`colors.ts:9-16`) falls back to colour slot 1 and the name "Uncategorised".
+5. **Fire-and-forget async handler.** `void handleImport(file)` (`SettingsPage.tsx:352`) means any exception thrown after `await file.text()` becomes an unhandled promise rejection with no toast.
+6. **Destructive action without confirmation.** Import replaces everything immediately, while the less destructive "Load sample data" asks first.
+
+## Review questions
+
+**Why validate a file this same app exported?** Files are edited by hand, truncated by downloads, produced by older builds, or (exercise 3) produced by this build with a bug. The validator is the only place that sees all of them.
+
+**Why does the parser return a result instead of throwing?** The caller must handle both branches to get at the data; with `throw`, forgetting the `try` compiles fine and fails at runtime.
+
+**What does the test suite not prove?** That `handleImport` replaces nothing on failure (no component test covers it), that real exported data round-trips, and anything about partial writes. Name these specifically in a PR rather than writing "not production ready".

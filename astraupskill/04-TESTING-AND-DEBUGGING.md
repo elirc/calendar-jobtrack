@@ -1,62 +1,85 @@
-# Testing and debugging
+# Tests, gaps and debugging
 
 [Course index](README.md)
 
 ## Run the checks
 
-From this project root, install its declared dependencies:
-
 ```powershell
-npm install
-npm run dev
+npm test                                # whole suite, once
+npx vitest run src/lib/backup.test.ts   # just the backup tests
+npm run test:watch                      # re-run on save while you work
+npm run typecheck
 ```
 
-Open the local Vite URL. This app stores its data in the browser, so no API process or PostgreSQL service is required. Keep using the same origin: changing the hostname or port selects a different browser storage area.
+Vitest is configured in [vite.config.ts](../vite.config.ts): `jsdom` environment, `globals: true`, setup file `src/test/setup.ts`, and a 30-second test timeout because full-page React renders under jsdom are slow on modest machines (the comment in the config says so). The setup file adds `@testing-library/jest-dom` matchers, stubs `window.matchMedia`, and runs `localStorage.clear()` after every test, so each test starts with empty stores.
 
-```powershell
-npm test
-npm run build
-```
+## What is in the suite
 
-The existing Vitest suite runs alongside the new import regressions. Use synthetic records and a separate browser profile for practice resets. The test fixtures use fresh simulated storage. A browser check separately verifies the built app in Chromium. Export a copy of learning progress before experimenting with restore behavior.
+Static count as of 2026-10-06 (counting `it(` / `test(` calls in the source; `it.each` rows counted separately):
 
-```text
-npm test
-npm run build
-```
-This app uses Zustand/localStorage. parseBackup is pure and approves records before the calling UI replaces stores. Validation is not a transaction across the later storage writes.
-## What the test suite proves
+| File | Tests | What it covers |
+|---|---|---|
+| `src/lib/backup.test.ts` | 12 | parse shape, nested validation, CSV export |
+| `src/lib/recurrence.test.ts` | 11 | series expansion, `until`, exceptions, month-end skipping, multi-day buckets |
+| `src/store/stores.test.ts` | 16 | store actions: exceptions and detaching occurrences, shifting events, category-delete fallback, stage history that never empties |
+| `src/features/stats/analytics.test.ts` | 19 | streaks, per-day counts, funnel, time to first response, stale applications |
+| `src/features/game/rules.test.ts` | 15 | XP, levels, achievements |
+| `src/features/jobs/JobsPage.test.tsx` | 7 | board/table interaction through React Testing Library |
+| `src/features/calendar/TimeGridView.test.ts` | 5 | lane packing for overlapping events |
+| `src/App.test.tsx` | 5 calls, one an `it.each` over 4 pages | landing page, theme, view switching, a recurring series in the month grid, every page rendering with sample data |
 
-Read [src/lib/backup.test.ts](../src/lib/backup.test.ts). The suite targets **runtime schemas, nested records and import boundaries** and uses the worked fixture:
+That is 90 `it` calls and 93 executed cases across 8 files. Re-count yourself if the suite has changed: `npx vitest run` prints the totals.
 
-A backup created by buildBackup still imports. Change an event start to 2026-02-30T09:00, set recurrence interval to zero, duplicate an ID, empty required application history or invert salary bounds: parseBackup returns an error before store replacement.
+## What the backup tests prove, and what they do not
 
-The expectation should not be copied from the function being tested. Hand-calculate counts, amounts, identities or elapsed time first. Otherwise the same mistake can appear in both implementation and expected result. Tests that exercise only a mocked dependency prove a narrower contract than tests against the real dependency; read the helper to understand which kind you are running.
+They prove:
 
-This project uses Vitest and simulated browser storage. Browser checks exercise the built client separately. Read the project verification page for the exact observed checks and limits.
+- a file produced by `buildBackup` from defaults and factory records is accepted;
+- each of the listed malformations is rejected without throwing;
+- the specific messages for non-JSON, wrong-version and missing-arrays cases.
 
-## Debugging workflow
+They do **not** prove:
 
-1. Reproduce the smallest failing case with the exact input saved in your notes.
-2. Inspect the relevant event/request. Confirm the intended handler actually ran.
-3. Pause at `validateBackupRecords` and inspect input types as well as values.
-4. Follow validation branches, noting whether any state or persistence changed before rejection.
-5. Inspect the write result and the subsequent render/response. Separate storage correctness from display correctness.
-6. Add a regression reproducing the failure, make the smallest justified fix, then run the focused suite and relevant broader checks.
+- **which check rejected each mutation** in the table-driven test (only `ok === false` is asserted). This hides a real problem: the `dayEndHour` mutation (`backup.test.ts:114`) modifies the shared `DEFAULT_SETTINGS` object, so the salary case and the following "nested nonobjects" test start from a backup whose settings are already invalid. They pass, but not because of what they test. See exercise 1;
+- that **real** exported data round-trips. The fixture uses defaults and one factory record each; it never exercises `detachedFrom`, `jobId`, a recurrence, a salary, multiple history entries or non-default settings like `dailyGoal: 2.5`;
+- anything about `handleImport`: no test renders `SettingsPage` and imports a file, so the "nothing is replaced on failure" promise is checked by reading the code, not by a test;
+- atomicity of the three writes.
 
-Avoid changing several layers at once when you do not yet know where the failure starts. A correct backend with a stale UI needs a different fix from a malformed query or an invalid saved document.
+### Gaps the validator accepts today
 
-## Failure experiments
+Each of these was confirmed by running `validateBackupRecords` against a minimal valid backup (see [VERIFICATION.md](VERIFICATION.md)). Each returns `null`, meaning "valid":
 
-- Reuse the invalid fixture from the tests and verify no unintended records or fields change.
-- Reload or restart after a successful operation to distinguish persistence from temporary screen state.
-- Repeat the operation and explain whether it should be idempotent, rejected or intentionally create another record.
-- Simulate the relevant timing or storage failure only in a disposable fixture. Restore normal behavior after the experiment.
+| Input | Why it is accepted | Real impact today |
+|---|---|---|
+| event `categoryId: "missing"` | no reference check | renders with slot-1 colour and name "Uncategorised" (`colors.ts:9-16`) |
+| event `jobId: "nope"` | no reference check | none visible; `removeEventsForJob` just never matches it |
+| event `createdAt: "x 2026"` | `stamp` uses lenient `Date.parse` | none visible yet; a future "sort by created" would misbehave |
+| `settings.stalePeriodDays: 1` | validator floor is 1, form floor is 3 | a quiet-period the UI could never set |
+| `settings.evil: 1` (extra key) | no check for unknown keys | lands in the in-memory store via the spread, but `partialize: pickSettings` (`settings.ts:54`) drops it on persist |
+| recurrence `byWeekday: [1, 1, 1]` | duplicates not checked | none; `includes` ignores repeats |
+| recurrence `until` before the event start | no ordering check | the series produces no occurrences |
+| salary `2.5` or `1e308` | only finite and ≥ 0 are checked | stored as given |
+
+And one case the validator **rejects** that the app itself can produce: `settings.dailyGoal: 2.5`, reachable by typing a decimal into the daily-goal field (`SettingsPage.tsx:289`). That is a round-trip bug: the app exports a file it will not import.
+
+None of these is a disaster. The point is that "the validator exists" and "the validator matches the domain rules" are different claims, and only tests can keep them aligned.
+
+## Debugging an import that fails
+
+1. **Get the message.** The toast shows `result.error`. If it is one of the shape messages ("not valid JSON", "version N", "missing its ..."), the problem is in `parseBackup` (`backup.ts:38-83`). Otherwise use the table in chapter 3 to find the `return` in `backupValidation.ts`.
+2. **Reproduce in a test, not the browser.** Copy the failing file's JSON into a test as a string, or better, start from `validBackup()` and apply the one suspicious change. A test that fails reliably is faster than clicking through Settings.
+3. **Bisect the data.** If the message is generic ("Invalid application record.") and the file is large, delete half the applications and re-run. Repeat until one record remains. Then delete fields from that record one at a time.
+4. **Check the helper, not just the field.** If a value looks valid to you, run the helper's logic by hand in Node: `new Date('2026-02-29').toISOString()` is how you find out that 2026 is not a leap year.
+5. **Fix, then pin.** Add a regression test that would have caught it, and assert the message, not just `ok === false`.
+
+## Debugging an import that succeeds but looks wrong
+
+The validator ran and approved the file, so look downstream:
+
+- Open devtools → Application → Local Storage and read the three `questboard.*.v1` keys. That is the only durable truth in this app.
+- If storage is right but the screen is wrong, the problem is in rendering (for events, start with `expandEvents` in `src/lib/recurrence.ts:66`).
+- If storage is wrong, check the order of `replaceSettings` / `replaceCalendar` / `replaceJobs` (`SettingsPage.tsx:60-62`) and whether one of them transformed the data (`replaceCalendar` substitutes `DEFAULT_CATEGORIES` for an empty list, `calendar.ts:170`).
 
 ## Reading an assertion failure
 
-“Expected 3, received 4” is evidence about one observation, not a complete diagnosis. Ask whether the fixture created an extra record, the operation ran twice, an old record survived, or the assertion looked at an unfiltered collection. Start from the state table and trace the first point where the actual value diverges. A stack trace identifies where the program noticed a problem, which may be later than the code that caused it.
-
-## Verification record
-
-The companion [VERIFICATION.md](VERIFICATION.md) records checks actually run for this implementation. Record your own command, date, result and any environmental prerequisite when practicing. A passing test does not imply every route, browser, dependency version or production deployment has been exercised.
+"Expected true, received false" from the table-driven test tells you that one of six mutations was **accepted**, not which one. Vitest prints the line of the `expect`, which is inside the loop, so you cannot tell from the stack trace either. Either add a message (`expect(result.ok, name).toBe(false)`) or convert the loop to `it.each` so each mutation has its own test name. Exercise 1 does exactly this.

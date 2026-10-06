@@ -1,116 +1,88 @@
-# Codebase map and reading order
+# Codebase map and the import trace
 
 [Course index](README.md)
 
-## The problem this project solves
+## The problem this course is about
 
-Backup parsing checked only outer arrays/settings presence, so malformed events, recurrence, application history or duplicate IDs could reach the stores. The improvement you will study is: Backup parsing validates supported version, settings, category/event/application IDs, real dates, recurrence bounds, nested history and salary relationships before approving replacement.
+A backup is a JSON file the user can edit, truncate, or get from an older build. Before the worked change, import only checked that the top-level arrays and the settings object existed, so a file with `events: [null]`, an impossible date or duplicate IDs could be written straight into the stores. Now `parseBackup` hands every candidate to `validateBackupRecords`, which checks each nested record before anything is replaced.
 
-## Data model
+## How the repository is laid out
 
-The browser stores calendar events, categories, job applications and settings with Zustand/localStorage. Events can recur and reference job IDs. Applications have a current stage plus StageChange history. A Backup contains all four stores, app marker, version and exportedAt.
+| Folder | What lives there | Read for this course? |
+|---|---|---|
+| `src/types.ts` | Every domain type: `CalendarEvent`, `Category`, `JobApplication`, `StageChange`, `Settings` | Yes, first |
+| `src/store/` | Three Zustand stores, each persisted to its own `localStorage` key | Yes, the `replaceAll` actions |
+| `src/lib/` | Pure helpers: `backup.ts`, `backupValidation.ts`, `recurrence.ts`, `date.ts`, `demo.ts` | Yes |
+| `src/features/settings/SettingsPage.tsx` | Export, import, sample data, delete everything | Yes, `handleImport` |
+| `src/features/calendar/` | Month, week, day and agenda views, event editor | Only `colors.ts` |
+| `src/features/jobs/`, `stats/`, `game/` | Board/table, charts, streaks and badges | No |
+| `src/components/` | UI primitives (`Modal`, `ConfirmDialog`, `Toast`) and SVG charts | Only if you build the confirm-before-import exercise |
+| `src/test/` | `factories.ts` (`makeEvent`, `makeApplication`) and `setup.ts` | Yes, for writing tests |
 
-An object is a named collection of fields. An array is an ordered collection of values. An id answers “which record?”; an index answers “where is it in this array right now?” Those questions are different whenever the list can be filtered, reordered or edited. Persisted data is the form that must survive a process/page restart. Derived data can be recomputed from that persisted state.
+## The data model
 
-## Trace one action
+Read [src/types.ts](../src/types.ts) once, slowly. Three details matter for import:
 
-1. The Settings UI reads an uploaded JSON backup.
-2. JSON parsing yields unknown runtime values.
-3. The import validator checks nested records, identity and numeric/date constraints.
-4. A valid result reaches the existing replacement operation.
-5. The storage layer writes the accepted candidate according to its documented boundary.
-6. The UI reloads or renders the saved result and reports rejected input.
+- **Two kinds of date string.** `LocalDateTime` is `YYYY-MM-DDTHH:mm` with no time zone (`types.ts:1-2`), used for event `start`/`end`. `DateKey` is `YYYY-MM-DD` (`types.ts:3-4`), used for `appliedDate`, history `date`, recurrence `until` and `exceptions`. `createdAt`/`updatedAt` are full ISO instants from `new Date().toISOString()`. The validator has a different check for each (chapter 2).
+- **Optional fields.** `detachedFrom?` and `jobId?` on `CalendarEvent` (`types.ts:34,36`) may be absent; `recurrence` is never absent but may be `null` (`types.ts:30`). The validator treats "absent" and "null" differently for exactly these fields.
+- **History is never empty.** `JobApplication.history` is documented as "Always contains at least the creation entry" (`types.ts:107`), and the store enforces it: `removeHistoryEntry` refuses to delete the last entry (`src/store/jobs.ts:127-129`). The validator mirrors that rule (`backupValidation.ts:125-127`).
+
+## Where the data is stored
+
+Each store wraps its state in Zustand's `persist` middleware, which serializes the state to `localStorage` whenever it changes:
+
+| Store | `localStorage` key | `replaceAll` |
+|---|---|---|
+| [src/store/settings.ts](../src/store/settings.ts) | `questboard.settings.v1` (line 51) | `set({ ...DEFAULT_SETTINGS, ...settings })` (line 47) |
+| [src/store/calendar.ts](../src/store/calendar.ts) | `questboard.calendar.v1` (line 175) | replaces events; empty categories fall back to `DEFAULT_CATEGORIES` (lines 169-170) |
+| [src/store/jobs.ts](../src/store/jobs.ts) | `questboard.jobs.v1` (line 140) | `set({ applications })` (line 136) |
+
+Note `partialize` in the settings store (`settings.ts:54`): only the fields `pickSettings` copies are written to storage. Remember this when you reach the "extra keys" question in chapter 4.
+
+## Trace one import, file by file
+
+1. **The file input.** `SettingsPage.tsx:345-355` is a hidden `<input type="file" accept="application/json,.json">`. Its `onChange` calls `handleImport(file)` and then resets `e.target.value = ''` (line 353) so choosing the same file twice still fires `onChange`.
+2. **Read and parse.** `handleImport` (`SettingsPage.tsx:53`) does `parseBackup(await file.text())`. Nothing is written before the result is known.
+3. **Shape checks.** `parseBackup` (`src/lib/backup.ts:38-88`) runs `JSON.parse` inside `try/catch`, then checks the `app` marker (line 51), the exact version (lines 54-62), the presence of the arrays (lines 63-80) and of settings (line 81).
+4. **Record checks.** `validateBackupRecords(candidate)` (`backup.ts:85`, defined at `backupValidation.ts:4`) walks settings, the export timestamp, every category, event and application, and returns the first problem as a string, or `null`.
+5. **Failure path.** If `result.ok` is false, `handleImport` shows a toast with `result.error` for 8 seconds (`SettingsPage.tsx:55-58`) and returns. No store has been touched.
+6. **Success path.** Three separate replacements run in order: settings, calendar, jobs (`SettingsPage.tsx:60-62`). Each `replaceAll` triggers its own `persist` write. A toast then reports counts taken from the parsed backup, not re-read from the stores (lines 63-66).
 
 ```mermaid
 flowchart LR
-    A[Input or user action] --> B[Validate and normalize]
-    B --> C[Compute intended change]
-    C --> D[Commit at the state boundary]
-    D --> E[Return or render observed state]
-    B --> F[Explain invalid input]
-    D --> G[Handle a failed write]
+    F[file input<br/>SettingsPage:345] --> H[handleImport<br/>SettingsPage:53]
+    H --> P[parseBackup<br/>backup.ts:38]
+    P -->|shape ok| V[validateBackupRecords<br/>backupValidation.ts:4]
+    P -->|error| T[toast, return]
+    V -->|string| T
+    V -->|null| R1[replaceSettings]
+    R1 --> R2[replaceCalendar]
+    R2 --> R3[replaceJobs]
+    R1 -.persist.-> LS1[(settings.v1)]
+    R2 -.persist.-> LS2[(calendar.v1)]
+    R3 -.persist.-> LS3[(jobs.v1)]
 ```
 
-This diagram names responsibilities, not necessarily separate files. A small browser program can keep them in app.js. A larger API spreads them across controllers, services and models. Follow the actual sequence above rather than assuming every repository has the same architecture.
+The export path is the mirror image: `handleExport` (`SettingsPage.tsx:45-51`) calls `buildBackup` (`backup.ts:16-28`) with `pickSettings(settings)` so the store's action functions are not serialized.
 
-## Where to read first
+## Reading order
 
-1. [src/lib/backupValidation.ts](../src/lib/backupValidation.ts): locate `validateBackupRecords` and read its inputs, branches and return/side effects.
-2. [src/lib/backup.test.ts](../src/lib/backup.test.ts): read the scenario names before the helper code.
-3. The root [README](../README.md): connect setup and the larger application workflow.
-
-## Source navigation
-
-- [src/App.test.tsx](../src/App.test.tsx)
-- [src/App.tsx](../src/App.tsx)
-- [src/components/charts/ChartFrame.tsx](../src/components/charts/ChartFrame.tsx)
-- [src/components/charts/ColumnChart.tsx](../src/components/charts/ColumnChart.tsx)
-- [src/components/charts/Funnel.tsx](../src/components/charts/Funnel.tsx)
-- [src/components/charts/HBarChart.tsx](../src/components/charts/HBarChart.tsx)
-- [src/components/charts/Heatmap.tsx](../src/components/charts/Heatmap.tsx)
-- [src/components/charts/StatTile.tsx](../src/components/charts/StatTile.tsx)
-- [src/components/charts/scale.ts](../src/components/charts/scale.ts)
-- [src/components/layout/AppShell.tsx](../src/components/layout/AppShell.tsx)
-- [src/components/ui/Button.tsx](../src/components/ui/Button.tsx)
-- [src/components/ui/ConfirmDialog.tsx](../src/components/ui/ConfirmDialog.tsx)
-- [src/components/ui/EmptyState.tsx](../src/components/ui/EmptyState.tsx)
-- [src/components/ui/Field.tsx](../src/components/ui/Field.tsx)
-- [src/components/ui/Modal.tsx](../src/components/ui/Modal.tsx)
-- [src/components/ui/Segmented.tsx](../src/components/ui/Segmented.tsx)
-- [src/components/ui/StageBadge.tsx](../src/components/ui/StageBadge.tsx)
-- [src/components/ui/Toast.tsx](../src/components/ui/Toast.tsx)
-- [src/features/calendar/AgendaView.tsx](../src/features/calendar/AgendaView.tsx)
-- [src/features/calendar/CalendarPage.tsx](../src/features/calendar/CalendarPage.tsx)
-- [src/features/calendar/EventChip.tsx](../src/features/calendar/EventChip.tsx)
-- [src/features/calendar/EventEditor.tsx](../src/features/calendar/EventEditor.tsx)
-- [src/features/calendar/MonthView.tsx](../src/features/calendar/MonthView.tsx)
-- [src/features/calendar/TimeGridView.test.ts](../src/features/calendar/TimeGridView.test.ts)
-- [src/features/calendar/TimeGridView.tsx](../src/features/calendar/TimeGridView.tsx)
-- [src/features/calendar/colors.ts](../src/features/calendar/colors.ts)
-- [src/features/game/ProgressPage.tsx](../src/features/game/ProgressPage.tsx)
-- [src/features/game/rules.test.ts](../src/features/game/rules.test.ts)
-- [src/features/game/rules.ts](../src/features/game/rules.ts)
-- [src/features/game/useGame.ts](../src/features/game/useGame.ts)
-- [src/features/jobs/BoardView.tsx](../src/features/jobs/BoardView.tsx)
-- [src/features/jobs/DailyGoalStrip.tsx](../src/features/jobs/DailyGoalStrip.tsx)
-- [src/features/jobs/JobEditor.tsx](../src/features/jobs/JobEditor.tsx)
-- [src/features/jobs/JobsPage.test.tsx](../src/features/jobs/JobsPage.test.tsx)
-- [src/features/jobs/JobsPage.tsx](../src/features/jobs/JobsPage.tsx)
-- [src/features/jobs/TableView.tsx](../src/features/jobs/TableView.tsx)
-- [src/features/jobs/stageMeta.ts](../src/features/jobs/stageMeta.ts)
-- [src/features/settings/SettingsPage.tsx](../src/features/settings/SettingsPage.tsx)
-- [src/features/stats/StatsPage.tsx](../src/features/stats/StatsPage.tsx)
-- [src/features/stats/analytics.test.ts](../src/features/stats/analytics.test.ts)
-- [src/features/stats/analytics.ts](../src/features/stats/analytics.ts)
-- [src/lib/backup.test.ts](../src/lib/backup.test.ts)
-- [src/lib/backup.ts](../src/lib/backup.ts)
-- [src/lib/backupValidation.ts](../src/lib/backupValidation.ts)
-- [src/lib/cn.ts](../src/lib/cn.ts)
-- [src/lib/date.ts](../src/lib/date.ts)
-- [src/lib/demo.ts](../src/lib/demo.ts)
-- [src/lib/id.ts](../src/lib/id.ts)
-- [src/lib/recurrence.test.ts](../src/lib/recurrence.test.ts)
-- [src/lib/recurrence.ts](../src/lib/recurrence.ts)
-- [src/main.tsx](../src/main.tsx)
-- [src/store/calendar.ts](../src/store/calendar.ts)
-- [src/store/jobs.ts](../src/store/jobs.ts)
-- [src/store/settings.ts](../src/store/settings.ts)
-- [src/store/stores.test.ts](../src/store/stores.test.ts)
-- [src/types.ts](../src/types.ts)
-- [src/vite-env.d.ts](../src/vite-env.d.ts)
-- [vite.config.ts](../vite.config.ts)
-
-## A practical reading technique
-
-At each function boundary, write down the value coming in, the value going out and any side effect. A side effect includes a storage write, SQL query, network request, timer registration or DOM update. If a function calls another function, inspect only that next dependency until you can finish the chosen trace. Return to unrelated files later.
-
-For this lesson, start with: **A backup created by buildBackup still imports. Change an event start to 2026-02-30T09:00, set recurrence interval to zero, duplicate an ID, empty required application history or invert salary bounds: parseBackup returns an error before store replacement.** Mark where the id, time, amount or other important value changes representation. For example, JSON serializes values into text; a date field may be a calendar string; SQL aggregates may return a different type from individual rows. Representation changes are common bug locations.
+1. [src/lib/backup.ts](../src/lib/backup.ts) lines 1-88: the `Backup` type, `buildBackup`, `parseBackup`.
+2. [src/lib/backupValidation.ts](../src/lib/backupValidation.ts): read the helper predicates (lines 5-24) first, then each `for` loop.
+3. [src/features/settings/SettingsPage.tsx](../src/features/settings/SettingsPage.tsx) lines 45-67: export and import handlers.
+4. [src/lib/backup.test.ts](../src/lib/backup.test.ts): read the `it(...)` names before the bodies.
+5. [src/test/factories.ts](../src/test/factories.ts): what a "valid" event and application look like in tests.
 
 ## Check your understanding
 
-Without reading the solution, answer: Who owns the mutable state? Which input is untrusted? Which function first decides whether the operation is valid? What survives reload or restart? What observation would prove that the operation partially failed? Point to a source file for each answer, rather than describing a generic app from memory.
+Answer each with a file and line, then check against the trace above.
+
+1. Which function first decides that an import is invalid? (Trick: there are two candidates, depending on what is wrong.)
+2. After a successful import, which three `localStorage` keys changed, and in what order were they written?
+3. If `validateBackupRecords` returns a string, has any `set()` call run yet?
+4. What does the success toast count: what is in the stores, or what was in the file?
+5. Why does the file input clear its own value after each selection?
 
 ## Code style note
 
-The repository uses single quotes and no semicolons (see `src/App.tsx`); the files touched by this course were reformatted to match, so a `git diff` of `src/lib/backup.ts` shows behavior, not punctuation. There is no `.prettierrc`; if you add one, use `{ "singleQuote": true, "semi": false }`.
-
+The repository uses single quotes and no semicolons. There is no Prettier config committed; match the surrounding file when you write code for the exercises.
